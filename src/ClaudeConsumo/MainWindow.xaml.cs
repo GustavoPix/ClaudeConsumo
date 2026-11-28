@@ -79,6 +79,7 @@ public partial class MainWindow : Window
                 new IntPtr(ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE));
             AutoStartItem.IsChecked = IsAutoStartEnabled();
             HookItem.IsChecked = HookBridge.IsInstalled();
+            SetupMenuWatch();
             PlaceNearClock();
             UpdateActivity();
             _activityTimer.Start();
@@ -351,9 +352,6 @@ public partial class MainWindow : Window
     private void PlaceNearClock()
     {
         if (_hwnd == IntPtr.Zero) return;
-        // Com o menu ou o tooltip abertos, não reafirma o "sempre no topo": senão o widget
-        // passa por cima do popup (ambos são janelas topmost).
-        if (Root.ContextMenu?.IsOpen == true || Tip.IsOpen) return;
 
         var tray = Native.FindWindow("Shell_TrayWnd", null);
         if (tray == IntPtr.Zero || !Native.GetWindowRect(tray, out var tb)) return;
@@ -396,9 +394,75 @@ public partial class MainWindow : Window
             y = tb.Bottom - h - (int)(120 * scale);
         }
 
-        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0,
-            Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+        // A barra de tarefas se reposiciona no topo de tempos em tempos, então o widget
+        // reafirma o "sempre no topo" a cada segundo. Com o menu ou o tooltip abertos, ele
+        // fica logo abaixo do popup (que vai para o topo), para não cobri-lo nem sumir
+        // atrás da barra.
+        const uint flags = Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW;
+        if (OpenPopupHwnd() is { } popup && popup != IntPtr.Zero)
+        {
+            Native.SetWindowPos(popup, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            Native.SetWindowPos(_hwnd, popup, x, y, 0, 0, flags);
+        }
+        else
+        {
+            Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0, flags);
+        }
     }
+
+    /// <summary>Janela do menu de contexto ou do tooltip, se algum estiver aberto.</summary>
+    private IntPtr? OpenPopupHwnd()
+    {
+        if (Root.ContextMenu is { IsOpen: true } menu) return HwndOf(menu);
+        if (Tip.IsOpen) return HwndOf(Tip);
+        return null;
+    }
+
+    private static IntPtr HwndOf(Visual v) =>
+        (PresentationSource.FromVisual(v) as HwndSource)?.Handle ?? IntPtr.Zero;
+
+    // ---------- Fechar o menu ao clicar fora ----------
+
+    // O widget nunca recebe foco (WS_EX_NOACTIVATE, para não roubar o foco das suas
+    // janelas), então o Windows não avisa o menu quando você clica em outro lugar.
+    // Enquanto o menu está aberto, um timer curto observa os botões do mouse e fecha
+    // o menu se houver clique fora dele e fora do widget.
+    private readonly DispatcherTimer _menuWatch = new() { Interval = TimeSpan.FromMilliseconds(40) };
+    private bool _menuButtonWasDown;
+
+    private void SetupMenuWatch()
+    {
+        if (Root.ContextMenu is not { } menu) return;
+        menu.Opened += (_, _) =>
+        {
+            _menuButtonWasDown = AnyMouseButtonDown(); // ignora o clique que abriu o menu
+            _menuWatch.Start();
+            PlaceNearClock();
+        };
+        menu.Closed += (_, _) => { _menuWatch.Stop(); Debug("menu: fechado"); };
+        _menuWatch.Tick += (_, _) =>
+        {
+            bool down = AnyMouseButtonDown();
+            bool pressed = down && !_menuButtonWasDown;
+            _menuButtonWasDown = down;
+            if (!pressed || !menu.IsOpen) return;
+
+            Native.GetCursorPos(out var pt);
+            if (Inside(HwndOf(menu), pt) || Inside(_hwnd, pt)) return;
+            Debug($"menu: clique fora em {pt.X},{pt.Y} — fechando");
+            menu.IsOpen = false;
+        };
+    }
+
+    private static bool AnyMouseButtonDown() =>
+        (Native.GetAsyncKeyState(Native.VK_LBUTTON) & 0x8000) != 0 ||
+        (Native.GetAsyncKeyState(Native.VK_RBUTTON) & 0x8000) != 0 ||
+        (Native.GetAsyncKeyState(Native.VK_MBUTTON) & 0x8000) != 0;
+
+    private static bool Inside(IntPtr hwnd, Native.POINT pt) =>
+        hwnd != IntPtr.Zero && Native.GetWindowRect(hwnd, out var r) &&
+        pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom;
 
     private static readonly bool DebugOn = Environment.GetEnvironmentVariable("CLAUDECONSUMO_DEBUG") == "1";
     private static void Debug(string msg)

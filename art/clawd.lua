@@ -156,3 +156,19 @@ newSheet({180, 180, 180, 180}, function(img, f)
   local show = { {1}, {1, 2}, {2}, {} }
   for _, k in ipairs(show[f]) do zGlyph(img, spots[k][1], spots[k][2]) end
 end, "clawd_sleeping")
+
+-- Ícone do app (.ico 48x48): o Clawd parado, centralizado num quadro 24x24 e ampliado 2x
+do
+  local spr = Sprite(24, 24, ColorMode.RGB)
+  local img = spr.cels[1].image
+  local x0 = 4
+  for _, dx in ipairs({1, 4, 11, 14}) do rect(img, x0 + dx, 17, 1, 4, ORANGE2) end
+  rect(img, x0, 8, 16, 9, ORANGE)
+  rect(img, x0, 16, 16, 1, ORANGE2)
+  rect(img, x0 - 2, 12, 2, 2, ORANGE); rect(img, x0 + 16, 12, 2, 2, ORANGE)
+  rect(img, x0 + 4, 10, 1, 2, EYE); rect(img, x0 + 11, 10, 1, 2, EYE)
+  spr:saveAs(app.fs.joinPath(outDir, "clawd_icon.aseprite"))
+  spr:resize(48, 48)
+  spr:saveCopyAs(app.fs.joinPath(assetsDir, "clawd.ico"))
+  spr:close()
+end

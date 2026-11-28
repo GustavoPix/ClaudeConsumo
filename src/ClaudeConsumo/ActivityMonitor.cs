@@ -20,12 +20,14 @@ public sealed class ActivityMonitor
     /// <summary>De 1 a 30 min parado; depois disso, dormindo.</summary>
     public static readonly TimeSpan SleepAfter = TimeSpan.FromMinutes(30);
     /// <summary>Uma ferramenta "rodando" sem nenhuma escrita por mais que isso é considerada abandonada.</summary>
-    private static readonly TimeSpan BusyStale = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan ToolStale = TimeSpan.FromMinutes(10);
+    /// <summary>O modelo "gerando" sem escrever nada por mais que isso é considerado encerrado.</summary>
+    private static readonly TimeSpan GeneratingStale = TimeSpan.FromMinutes(3);
 
     /// <summary>Ferramentas que sempre esperam uma resposta do usuário.</summary>
     private static readonly HashSet<string> AskTools = ["AskUserQuestion", "ExitPlanMode"];
 
-    private enum SessionKind { Done, Busy, Waiting }
+    private enum SessionKind { Done, Generating, ToolRunning, Waiting }
 
     private sealed record SessionInfo(SessionKind Kind, string? Cwd);
 
@@ -65,12 +67,19 @@ public sealed class ActivityMonitor
                     _cache[file] = c;
                 }
 
+                // Transcripts de subagentes (agent-*.jsonl, pasta subagents) só contam como atividade
+                // recente: terminam com o tool_result do "handback", que não significa trabalho em
+                // andamento. Enquanto um subagente roda, a sessão principal fica com a ferramenta
+                // Agent/Task pendente e já conta como trabalhando.
+                if (IsSubagent(file)) continue;
+
                 switch (c.Info.Kind)
                 {
                     case SessionKind.Waiting:
                         waitingProject ??= ProjectName(c.Info.Cwd);
                         break;
-                    case SessionKind.Busy when age < BusyStale:
+                    case SessionKind.ToolRunning when age < ToolStale:
+                    case SessionKind.Generating when age < GeneratingStale:
                         busy = true;
                         busyProject ??= ProjectName(c.Info.Cwd);
                         break;
@@ -104,6 +113,10 @@ public sealed class ActivityMonitor
         }
         return new ActivityStatus(ClawdState.Sleeping, last, null);
     }
+
+    private static bool IsSubagent(string file) =>
+        Path.GetFileName(file).StartsWith("agent-", StringComparison.OrdinalIgnoreCase) ||
+        file.Contains(Path.DirectorySeparatorChar + "subagents" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private static string? ProjectName(string? cwd) =>
         string.IsNullOrWhiteSpace(cwd) ? null : Path.GetFileName(cwd.TrimEnd('\\', '/'));
@@ -153,7 +166,7 @@ public sealed class ActivityMonitor
             // "[Request interrupted by user]" encerra o turno
             if (FirstText(content) is { } txt && txt.StartsWith("[Request interrupted", StringComparison.Ordinal))
                 return SessionKind.Done;
-            return SessionKind.Busy; // prompt ou resultado de ferramenta: o modelo está gerando
+            return SessionKind.Generating; // prompt ou resultado de ferramenta: o modelo está gerando
         }
 
         if (content.ValueKind == JsonValueKind.Array)
@@ -168,11 +181,11 @@ public sealed class ActivityMonitor
                     if (name is not null && AskTools.Contains(name)) return SessionKind.Waiting;
                 }
             }
-            if (anyTool) return SessionKind.Busy; // ferramenta rodando (ou aguardando permissão: ver hook)
+            if (anyTool) return SessionKind.ToolRunning; // ou aguardando permissão: ver hook
         }
 
         var stop = msg.TryGetProperty("stop_reason", out var sr) && sr.ValueKind == JsonValueKind.String ? sr.GetString() : null;
-        return stop is "end_turn" or "stop_sequence" or "max_tokens" or "refusal" ? SessionKind.Done : SessionKind.Busy;
+        return stop is "end_turn" or "stop_sequence" or "max_tokens" or "refusal" ? SessionKind.Done : SessionKind.Generating;
     }
 
     private static string? FirstText(JsonElement content)

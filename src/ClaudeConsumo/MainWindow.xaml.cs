@@ -15,15 +15,24 @@ public partial class MainWindow : Window
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppName = "ClaudeConsumo";
 
-    private static readonly TimeSpan PollNormal = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan PollBackoff = TimeSpan.FromMinutes(5);
+    // O endpoint de uso tem um limite de consultas apertado e compartilhado com o próprio
+    // Claude Code (CLI, app desktop, sessões remotas) que usam o mesmo login. Por isso o
+    // widget consulta pouco e aproveita o cache que o Claude Code grava em ~/.claude.json.
+
+    /// <summary>Intervalo normal entre consultas à API de uso.</summary>
+    private static readonly TimeSpan PollNormal = TimeSpan.FromMinutes(10);
+    /// <summary>Espera após um 429 sem Retry-After; dobra a cada 429 seguido, até o teto.</summary>
+    private static readonly TimeSpan BackoffStart = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan BackoffMax = TimeSpan.FromMinutes(30);
+    /// <summary>Intervalo mínimo entre consultas pedidas por clique.</summary>
+    private static readonly TimeSpan ManualMinGap = TimeSpan.FromMinutes(2);
 
     private readonly UsageService _service = new();
     private readonly ActivityMonitor _monitor = new();
     private readonly DispatcherTimer _animTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private readonly DispatcherTimer _activityTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _placeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+    private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(15) };
 
     private sealed record Anim(BitmapSource[] Frames, TimeSpan[] Durations);
 
@@ -34,11 +43,16 @@ public partial class MainWindow : Window
 
     private UsageSnapshot? _last;
     private string? _error;
+    private DateTimeOffset _lastRequest = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
+    private TimeSpan _backoff = TimeSpan.Zero;
+    private bool _rateLimited;
     private IntPtr _hwnd;
 
     public MainWindow()
     {
         InitializeComponent();
+        if (DebugOn) UsageService.Log = Debug;
         _anims[ClawdState.Working] = LoadAnim("clawd_working");
         _anims[ClawdState.Idle] = LoadAnim("clawd_idle");
         _anims[ClawdState.Waiting] = LoadAnim("clawd_waiting");
@@ -50,7 +64,11 @@ public partial class MainWindow : Window
 
         _animTimer.Tick += (_, _) => Animate();
         _placeTimer.Tick += (_, _) => { PlaceNearClock(); RenderTexts(); };
-        _pollTimer.Tick += async (_, _) => await RefreshAsync();
+        _pollTimer.Tick += async (_, _) =>
+        {
+            AdoptClaudeCodeCache();
+            if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync();
+        };
         _activityTimer.Tick += (_, _) => UpdateActivity();
 
         Loaded += async (_, _) =>
@@ -61,12 +79,23 @@ public partial class MainWindow : Window
                 new IntPtr(ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE));
             AutoStartItem.IsChecked = IsAutoStartEnabled();
             HookItem.IsChecked = HookBridge.IsInstalled();
+            SetupMenuWatch();
             PlaceNearClock();
             UpdateActivity();
             _activityTimer.Start();
             _animTimer.Start();
             _placeTimer.Start();
-            await RefreshAsync();
+
+            // Retoma o estado salvo: reiniciar o widget não gera uma consulta extra
+            if (UsageCache.Load() is { } st)
+            {
+                _last = st.Snapshot;
+                _nextPoll = st.NextPoll;
+                _backoff = st.Backoff;
+            }
+            AdoptClaudeCodeCache();
+            RenderTexts();
+            if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync();
             _pollTimer.Start();
         };
         SizeChanged += (_, _) => PlaceNearClock();
@@ -159,54 +188,118 @@ public partial class MainWindow : Window
 
     // ---------- Dados ----------
 
-    private async Task RefreshAsync()
+    private async Task RefreshAsync(bool manual = false)
     {
         if (_busy) return;
+        var now = DateTimeOffset.Now;
+        // Clique não fura a espera após um 429 nem consulta mais de uma vez a cada 2 min
+        if (manual && (now < _nextPoll && _backoff > TimeSpan.Zero || now - _lastRequest < ManualMinGap))
+        {
+            RenderTexts();
+            return;
+        }
+
         _busy = true;
+        _lastRequest = now;
         try
         {
             _last = await _service.FetchAsync();
             _error = null;
-            _pollTimer.Interval = PollNormal;
+            _rateLimited = false;
+            _backoff = TimeSpan.Zero;
+            _nextPoll = DateTimeOffset.Now + PollNormal;
+        }
+        catch (UsageException ex) when (ex.RateLimited)
+        {
+            _backoff = _backoff == TimeSpan.Zero ? BackoffStart
+                : TimeSpan.FromTicks(Math.Min(_backoff.Ticks * 2, BackoffMax.Ticks));
+            var wait = ex.RetryAfter > _backoff ? ex.RetryAfter.Value : _backoff;
+            _nextPoll = DateTimeOffset.Now + wait;
+            _error = ex.Message;
+            _rateLimited = true;
+            Debug($"429 retry-after={ex.RetryAfter?.TotalSeconds}s esperando {wait.TotalSeconds}s");
         }
         catch (UsageException ex)
         {
             _error = ex.Message;
-            _pollTimer.Interval = ex.Message.Contains("429") ? PollBackoff : PollNormal;
+            _rateLimited = false;
+            _nextPoll = DateTimeOffset.Now + PollNormal;
         }
         catch (Exception ex)
         {
             _error = "Erro inesperado: " + ex.Message;
+            _nextPoll = DateTimeOffset.Now + PollNormal;
         }
         finally
         {
             _busy = false;
             Debug(_error is null ? $"ok 5h={_last?.FiveHour} 7d={_last?.SevenDay}" : "erro: " + _error.ReplaceLineEndings(" "));
+            Debug($"próxima consulta às {_nextPoll:HH:mm:ss} (backoff {_backoff.TotalMinutes} min)");
+            UsageCache.Save(new UsageCache.State(_last, _nextPoll, _backoff));
             RenderTexts();
-            Debug($"tooltip: {TipFiveUsage.Text} | {TipFiveReset.Text} | {TipWeekUsage.Text} | {TipWeekReset.Text} | {TipStatus.Text}");
         }
     }
+
+    /// <summary>
+    /// Usa o uso que o Claude Code acabou de consultar (cache em ~/.claude.json) quando é mais
+    /// recente que o nosso, sem gastar uma consulta, e adia a próxima consulta do widget.
+    /// </summary>
+    private void AdoptClaudeCodeCache()
+    {
+        if (UsageCache.ReadClaudeCodeCache() is not { } cc) return;
+        if (_last is not null && cc.FetchedAt <= _last.FetchedAt) return;
+        if (DateTimeOffset.Now - cc.FetchedAt > PollNormal * 3) return; // velho demais
+
+        _last = cc;
+        _error = null;
+        _rateLimited = false;
+        var next = cc.FetchedAt + PollNormal;
+        if (next > _nextPoll) _nextPoll = next;
+        Debug($"usando cache do Claude Code de {cc.FetchedAt:HH:mm:ss}");
+        UsageCache.Save(new UsageCache.State(_last, _nextPoll, _backoff));
+        RenderTexts();
+    }
+
+    /// <summary>Se o horário de reset já passou, o uso daquela janela voltou a zero.</summary>
+    private static double Effective(UsageWindow w) =>
+        w.ResetsAt is { } r && r <= DateTimeOffset.Now ? 0 : w.Utilization;
 
     private void RenderTexts()
     {
         var s = _last;
-        SetRow(FivePct, FiveBar, s?.FiveHour.Utilization, s is not null && _error is null);
-        SetRow(WeekPct, WeekBar, s?.SevenDay.Utilization, s is not null && _error is null);
+        SetRow(FivePct, FiveBar, s is null ? null : Effective(s.FiveHour), s is not null);
+        SetRow(WeekPct, WeekBar, s is null ? null : Effective(s.SevenDay), s is not null);
         if (_error is not null && s is null) { FivePct.Text = "!"; WeekPct.Text = "!"; }
 
-        TipFiveUsage.Text = s is null ? "—" : $"{s.FiveHour.Utilization:0}% usado";
+        TipFiveUsage.Text = s is null ? "—" : $"{Effective(s.FiveHour):0}% usado";
         TipFiveReset.Text = s is null ? "" :
             s.FiveHour.ResetsAt is { } r5 && r5 > DateTimeOffset.Now
                 ? $"Reseta às {r5:HH:mm} ({Countdown(r5)})"
                 : "Sem sessão ativa — começa no próximo uso";
-        TipWeekUsage.Text = s is null ? "—" : $"{s.SevenDay.Utilization:0}% usado";
+        TipWeekUsage.Text = s is null ? "—" : $"{Effective(s.SevenDay):0}% usado";
         TipWeekReset.Text = s?.SevenDay.ResetsAt is { } r7
             ? $"Reseta {r7.ToString("ddd, dd/MM 'às' HH:mm", PtBr)} ({Countdown(r7)})"
             : "";
 
-        TipStatus.Text = _error is not null
-            ? "⚠ " + _error
-            : s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm:ss} · clique para atualizar";
+        var next = _nextPoll > DateTimeOffset.Now ? $"próxima consulta às {_nextPoll:HH:mm}" : "consultando…";
+        var via = s?.Source == "Claude Code" ? " (via Claude Code)" : "";
+        if (_error is not null && _rateLimited)
+        {
+            // Não é o limite do plano: é a API pedindo menos consultas
+            TipStatus.Text = s is null
+                ? $"A API de uso está limitando consultas; {next}."
+                : $"Dados de {s.FetchedAt:HH:mm}{via}. A API de uso pediu um intervalo maior entre consultas; {next}.";
+        }
+        else if (_error is not null)
+        {
+            TipStatus.Text = s is null
+                ? $"⚠ {_error}{Environment.NewLine}{next}"
+                : $"⚠ {_error} Mostrando dados de {s.FetchedAt:HH:mm}; {next}.";
+        }
+        else
+        {
+            TipStatus.Text = s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm}{via} · {next}";
+        }
     }
 
     private void SetRow(System.Windows.Controls.TextBlock pct, System.Windows.Controls.Border bar, double? value, bool ok)
@@ -301,9 +394,75 @@ public partial class MainWindow : Window
             y = tb.Bottom - h - (int)(120 * scale);
         }
 
-        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0,
-            Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+        // A barra de tarefas se reposiciona no topo de tempos em tempos, então o widget
+        // reafirma o "sempre no topo" a cada segundo. Com o menu ou o tooltip abertos, ele
+        // fica logo abaixo do popup (que vai para o topo), para não cobri-lo nem sumir
+        // atrás da barra.
+        const uint flags = Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW;
+        if (OpenPopupHwnd() is { } popup && popup != IntPtr.Zero)
+        {
+            Native.SetWindowPos(popup, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            Native.SetWindowPos(_hwnd, popup, x, y, 0, 0, flags);
+        }
+        else
+        {
+            Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0, flags);
+        }
     }
+
+    /// <summary>Janela do menu de contexto ou do tooltip, se algum estiver aberto.</summary>
+    private IntPtr? OpenPopupHwnd()
+    {
+        if (Root.ContextMenu is { IsOpen: true } menu) return HwndOf(menu);
+        if (Tip.IsOpen) return HwndOf(Tip);
+        return null;
+    }
+
+    private static IntPtr HwndOf(Visual v) =>
+        (PresentationSource.FromVisual(v) as HwndSource)?.Handle ?? IntPtr.Zero;
+
+    // ---------- Fechar o menu ao clicar fora ----------
+
+    // O widget nunca recebe foco (WS_EX_NOACTIVATE, para não roubar o foco das suas
+    // janelas), então o Windows não avisa o menu quando você clica em outro lugar.
+    // Enquanto o menu está aberto, um timer curto observa os botões do mouse e fecha
+    // o menu se houver clique fora dele e fora do widget.
+    private readonly DispatcherTimer _menuWatch = new() { Interval = TimeSpan.FromMilliseconds(40) };
+    private bool _menuButtonWasDown;
+
+    private void SetupMenuWatch()
+    {
+        if (Root.ContextMenu is not { } menu) return;
+        menu.Opened += (_, _) =>
+        {
+            _menuButtonWasDown = AnyMouseButtonDown(); // ignora o clique que abriu o menu
+            _menuWatch.Start();
+            PlaceNearClock();
+        };
+        menu.Closed += (_, _) => { _menuWatch.Stop(); Debug("menu: fechado"); };
+        _menuWatch.Tick += (_, _) =>
+        {
+            bool down = AnyMouseButtonDown();
+            bool pressed = down && !_menuButtonWasDown;
+            _menuButtonWasDown = down;
+            if (!pressed || !menu.IsOpen) return;
+
+            Native.GetCursorPos(out var pt);
+            if (Inside(HwndOf(menu), pt) || Inside(_hwnd, pt)) return;
+            Debug($"menu: clique fora em {pt.X},{pt.Y} — fechando");
+            menu.IsOpen = false;
+        };
+    }
+
+    private static bool AnyMouseButtonDown() =>
+        (Native.GetAsyncKeyState(Native.VK_LBUTTON) & 0x8000) != 0 ||
+        (Native.GetAsyncKeyState(Native.VK_RBUTTON) & 0x8000) != 0 ||
+        (Native.GetAsyncKeyState(Native.VK_MBUTTON) & 0x8000) != 0;
+
+    private static bool Inside(IntPtr hwnd, Native.POINT pt) =>
+        hwnd != IntPtr.Zero && Native.GetWindowRect(hwnd, out var r) &&
+        pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom;
 
     private static readonly bool DebugOn = Environment.GetEnvironmentVariable("CLAUDECONSUMO_DEBUG") == "1";
     private static void Debug(string msg)
@@ -323,9 +482,9 @@ public partial class MainWindow : Window
 
     // ---------- Interação ----------
 
-    private async void Root_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => await RefreshAsync();
+    private async void Root_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => await RefreshAsync(manual: true);
 
-    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync(manual: true);
 
     private void Exit_Click(object sender, RoutedEventArgs e) => Close();
 

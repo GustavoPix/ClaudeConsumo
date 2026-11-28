@@ -11,6 +11,11 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>1.1.0</Version>
     <StartupObject>ClaudeConsumo.Program</StartupObject>
+    <ApplicationIcon>Assets\clawd.ico</ApplicationIcon>
+    <!-- Nome exibido no Gerenciador de Tarefas -->
+    <AssemblyTitle>Claude Consumo</AssemblyTitle>
+    <Product>Claude Consumo</Product>
+    <Description>Widget de consumo do Claude na barra de tarefas</Description>
   </PropertyGroup>
 
   <ItemGroup>

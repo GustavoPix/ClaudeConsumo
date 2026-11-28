@@ -25,7 +25,10 @@ Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra,
   > Sessão (5h): 57% usado — Reseta às 23:00 (em 3h 05min)
   > Semanal: 28% usado — Reseta dom., 29/11 às 19:00 (em 23h 05min)
 - **Cores por nível**: a barra fica laranja normalmente, âmbar a partir de 50% e vermelha a partir de 80%.
-- **Atualização automática** a cada 60 s. Um clique atualiza na hora.
+- **Atualização automática** a cada 10 min, com um clique atualizando na hora (no máximo uma vez a cada 2 min). A API de uso tem um limite de consultas apertado e compartilhado com o próprio Claude Code (CLI, app desktop e sessões remotas no mesmo login). Por isso o widget:
+  - aproveita o uso que o Claude Code já consultou (`cachedUsageUtilization` em `~/.claude.json`), sem gastar consulta;
+  - salva o último resultado em `%LOCALAPPDATA%\ClaudeConsumo\state.json`, para que reiniciar não gere consulta extra;
+  - ao receber 429, mantém os últimos dados e espera 10, 20 e até 30 min antes de tentar de novo.
 - **Menu do botão direito**: Atualizar agora, Iniciar com o Windows, Avisar quando o Claude pedir permissão, Sair.
 - Acompanha o **tema claro/escuro** do Windows, se adapta ao **DPI** e se esconde em jogos de tela cheia e no modo apresentação.
 - Roda em **instância única**, sem ícone na barra e sem roubar o foco.

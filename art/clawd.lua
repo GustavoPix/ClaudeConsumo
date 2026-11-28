@@ -89,7 +89,7 @@ end, "clawd_working")
 
 -- Parado: em pé, piscando de vez em quando e bocejando
 --  1 olhos abertos | 2 piscada | 3 abertos | 4 olhos fechando + boca pequena
---  5-6 bocejo grande (corpo estica, braços sobem) | 7 boca pequena | 8 abertos | 9 piscada | 10 abertos
+--  5-6 bocejo grande (corpo estica) | 7 boca pequena | 8 abertos | 9 piscada | 10 abertos
 local idleDur = {1400, 120, 1600, 220, 450, 700, 220, 1200, 120, 900}
 newSheet(idleDur, function(img, f)
   local x0 = 4
@@ -97,12 +97,8 @@ newSheet(idleDur, function(img, f)
   local yawnSmall = (f == 4 or f == 7)
   local stretch = yawnBig and 1 or 0
   standing(img, x0, stretch)
-  -- braços
-  if yawnBig then
-    rect(img, x0 - 1, 1, 1, 5, ORANGE); rect(img, x0 + 16, 1, 1, 5, ORANGE)
-  else
-    rect(img, x0 - 2, 10, 2, 2, ORANGE); rect(img, x0 + 16, 10, 2, 2, ORANGE)
-  end
+  -- braços (ficam ao lado do corpo, inclusive no bocejo)
+  rect(img, x0 - 2, 10, 2, 2, ORANGE); rect(img, x0 + 16, 10, 2, 2, ORANGE)
   -- olhos
   if f == 2 or f == 9 or yawnBig then
     rect(img, x0 + 3, 9, 2, 1, EYE); rect(img, x0 + 11, 9, 2, 1, EYE)
@@ -156,3 +152,19 @@ newSheet({180, 180, 180, 180}, function(img, f)
   local show = { {1}, {1, 2}, {2}, {} }
   for _, k in ipairs(show[f]) do zGlyph(img, spots[k][1], spots[k][2]) end
 end, "clawd_sleeping")
+
+-- Ícone do app (.ico 48x48): o Clawd parado, centralizado num quadro 24x24 e ampliado 2x
+do
+  local spr = Sprite(24, 24, ColorMode.RGB)
+  local img = spr.cels[1].image
+  local x0 = 4
+  for _, dx in ipairs({1, 4, 11, 14}) do rect(img, x0 + dx, 17, 1, 4, ORANGE2) end
+  rect(img, x0, 8, 16, 9, ORANGE)
+  rect(img, x0, 16, 16, 1, ORANGE2)
+  rect(img, x0 - 2, 12, 2, 2, ORANGE); rect(img, x0 + 16, 12, 2, 2, ORANGE)
+  rect(img, x0 + 4, 10, 1, 2, EYE); rect(img, x0 + 11, 10, 1, 2, EYE)
+  spr:saveAs(app.fs.joinPath(outDir, "clawd_icon.aseprite"))
+  spr:resize(48, 48)
+  spr:saveCopyAs(app.fs.joinPath(assetsDir, "clawd.ico"))
+  spr:close()
+end

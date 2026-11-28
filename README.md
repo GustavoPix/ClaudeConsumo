@@ -4,9 +4,9 @@ Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra,
 
 ![Widget na barra de tarefas](docs/preview.png)
 
-| Trabalhando (sessão ativa) | Dormindo (sem sessão) |
-| :---: | :---: |
-| ![Clawd trabalhando](docs/clawd_working.gif) | ![Clawd dormindo](docs/clawd_sleeping.gif) |
+| Trabalhando | Parado | Aguardando resposta | Dormindo |
+| :---: | :---: | :---: | :---: |
+| ![Clawd trabalhando](docs/clawd_working.gif) | ![Clawd parado](docs/clawd_idle.gif) | ![Clawd aguardando](docs/clawd_waiting.gif) | ![Clawd dormindo](docs/clawd_sleeping.gif) |
 
 ## Funcionalidades
 
@@ -20,15 +20,43 @@ Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra,
   └───────┴──────────────┘
   ```
 
-- **Mascote animado**: o Clawd digita no notebook enquanto há uma sessão de 5h ativa e dorme quando não há.
+- **Mascote animado** que acompanha o que o Claude Code está fazendo (veja [Estados do Clawd](#estados-do-clawd)).
 - **Tooltip ao passar o mouse**: mostra o horário de reset da sessão de 5h e do limite semanal, com contagem regressiva.
   > Sessão (5h): 57% usado — Reseta às 23:00 (em 3h 05min)
   > Semanal: 28% usado — Reseta dom., 29/11 às 19:00 (em 23h 05min)
 - **Cores por nível**: a barra fica laranja normalmente, âmbar a partir de 50% e vermelha a partir de 80%.
 - **Atualização automática** a cada 60 s. Um clique atualiza na hora.
-- **Menu do botão direito**: Atualizar agora, Iniciar com o Windows, Sair.
+- **Menu do botão direito**: Atualizar agora, Iniciar com o Windows, Avisar quando o Claude pedir permissão, Sair.
 - Acompanha o **tema claro/escuro** do Windows, se adapta ao **DPI** e se esconde em jogos de tela cheia e no modo apresentação.
 - Roda em **instância única**, sem ícone na barra e sem roubar o foco.
+
+## Estados do Clawd
+
+| Estado | Quando |
+| --- | --- |
+| **Trabalhando** (digitando no notebook) | Alguma sessão do Claude Code está gerando resposta ou rodando uma ferramenta, ou houve atividade há menos de 1 min. |
+| **Parado** (piscando e bocejando) | A última atividade foi entre 1 e 30 min atrás. |
+| **Aguardando resposta** (com `!?`) | O Claude está esperando você: uma pergunta (`AskUserQuestion`), aprovação de plano (`ExitPlanMode`) ou um pedido de permissão. |
+| **Dormindo** (Zzz) | Nenhuma atividade há mais de 30 min. |
+
+O tooltip também mostra o estado, por exemplo "Parado há 12 min" ou "Claude aguarda sua resposta em MeuProjeto".
+
+### Como a atividade é detectada
+
+O widget lê os transcripts que o Claude Code grava em `%USERPROFILE%\.claude\projects\**\*.jsonl` (uma linha por mensagem) a cada 2 s, olhando só a data de modificação e a última mensagem de cada sessão. Funciona para o CLI e para as sessões do app desktop.
+
+Pedidos de **permissão** não ficam registrados no transcript. Para detectá-los, o widget usa um hook `Notification` do Claude Code (eventos `permission_prompt` e `elicitation_dialog`). Ative em **botão direito → Avisar quando o Claude pedir permissão**, ou pelo terminal:
+
+```powershell
+.\dist\ClaudeConsumo.exe --install-hook
+```
+
+Isso adiciona ao `~/.claude/settings.json` (com backup em `settings.json.claudeconsumo.bak`) um hook que executa `ClaudeConsumo.exe --hook`. Esse modo só grava um aviso em `%LOCALAPPDATA%\ClaudeConsumo\waiting` e termina; o aviso some assim que a sessão volta a escrever no transcript. Para remover, desmarque o item no menu ou rode `--uninstall-hook`.
+
+Limitações:
+
+- Depois que você aprova uma permissão, o Clawd continua com `!?` até a ferramenta terminar e o transcript ser atualizado.
+- Sem o hook, um pedido de permissão aparece como "trabalhando".
 
 ## Requisitos
 
@@ -64,7 +92,7 @@ Para abrir junto com o Windows, clique com o botão direito no widget e marque *
 2. Consulta `https://api.anthropic.com/api/oauth/usage`, o mesmo endpoint usado pelo comando `/usage` do Claude Code, que retorna a utilização e o horário de reset de cada janela.
 3. Quando o token expira, executa `claude auth status` em segundo plano. Isso faz o próprio Claude Code renovar o login. **O app nunca grava o arquivo de credenciais** e nenhuma informação sai da sua máquina, a não ser a chamada à API da Anthropic.
 
-O Clawd fica no estado "trabalhando" quando a janela de 5h tem um reset futuro e utilização acima de zero.
+O estado do Clawd vem dos transcripts locais do Claude Code (veja [Estados do Clawd](#estados-do-clawd)), não da API.
 
 ## Estrutura
 
@@ -74,8 +102,12 @@ art/
   clawd_*.aseprite          # arquivos-fonte dos sprites
 docs/                       # imagens do README
 src/ClaudeConsumo/
-  Assets/clawd_*.png        # sprite sheets (4 quadros de 24×20)
+  Assets/clawd_*.png        # sprite sheets (quadros de 24×20)
+  Assets/clawd_*.json       # duração de cada quadro (exportado pelo Aseprite)
+  Program.cs                # entrada: widget, --hook, --install-hook, --uninstall-hook
   MainWindow.xaml(.cs)      # widget: layout, animação, posição e tooltip
+  ActivityMonitor.cs        # estado do Clawd a partir dos transcripts do Claude Code
+  HookBridge.cs             # hook Notification (pedidos de permissão) e sua instalação
   UsageService.cs           # leitura do token e consulta à API de uso
   Native.cs                 # interop Win32 (barra de tarefas, estilos de janela)
 ```

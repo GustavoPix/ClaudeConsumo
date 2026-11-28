@@ -8,12 +8,7 @@ namespace ClaudeConsumo;
 
 public sealed record UsageWindow(double Utilization, DateTimeOffset? ResetsAt);
 
-public sealed record UsageSnapshot(UsageWindow FiveHour, UsageWindow SevenDay, DateTimeOffset FetchedAt)
-{
-    /// <summary>Há uma janela de 5h em andamento (alguém usou o Claude nas últimas horas).</summary>
-    public bool SessionActive =>
-        FiveHour.ResetsAt is { } r && r > DateTimeOffset.Now && FiveHour.Utilization > 0;
-}
+public sealed record UsageSnapshot(UsageWindow FiveHour, UsageWindow SevenDay, DateTimeOffset FetchedAt);
 
 public sealed class UsageException(string message, bool authProblem = false) : Exception(message)
 {
@@ -30,16 +25,7 @@ public sealed class UsageService : IDisposable
     private const string UsageUrl = "https://api.anthropic.com/api/oauth/usage";
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
 
-    public static string CredentialsPath
-    {
-        get
-        {
-            var dir = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
-            if (string.IsNullOrWhiteSpace(dir))
-                dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
-            return Path.Combine(dir, ".credentials.json");
-        }
-    }
+    public static string CredentialsPath => Path.Combine(ClaudePaths.ConfigDir, ".credentials.json");
 
     private static string ReadAccessToken()
     {

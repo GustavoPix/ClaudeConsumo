@@ -19,12 +19,16 @@ public partial class MainWindow : Window
     private static readonly TimeSpan PollBackoff = TimeSpan.FromMinutes(5);
 
     private readonly UsageService _service = new();
+    private readonly ActivityMonitor _monitor = new();
     private readonly DispatcherTimer _animTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private readonly DispatcherTimer _activityTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _placeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(60) };
 
-    private BitmapSource[] _working = [];
-    private BitmapSource[] _sleeping = [];
+    private sealed record Anim(BitmapSource[] Frames, TimeSpan[] Durations);
+
+    private readonly Dictionary<ClawdState, Anim> _anims = [];
+    private ActivityStatus _activity = new(ClawdState.Sleeping, null, null);
     private int _frame;
     private bool _busy;
 
@@ -35,9 +39,11 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        _working = LoadFrames("clawd_working.png");
-        _sleeping = LoadFrames("clawd_sleeping.png");
-        Clawd.Source = _sleeping[0];
+        _anims[ClawdState.Working] = LoadAnim("clawd_working");
+        _anims[ClawdState.Idle] = LoadAnim("clawd_idle");
+        _anims[ClawdState.Waiting] = LoadAnim("clawd_waiting");
+        _anims[ClawdState.Sleeping] = LoadAnim("clawd_sleeping");
+        Clawd.Source = _anims[ClawdState.Sleeping].Frames[0];
 
         ApplyTheme();
         SystemEvents.UserPreferenceChanged += (_, _) => Dispatcher.Invoke(ApplyTheme);
@@ -45,6 +51,7 @@ public partial class MainWindow : Window
         _animTimer.Tick += (_, _) => Animate();
         _placeTimer.Tick += (_, _) => { PlaceNearClock(); RenderTexts(); };
         _pollTimer.Tick += async (_, _) => await RefreshAsync();
+        _activityTimer.Tick += (_, _) => UpdateActivity();
 
         Loaded += async (_, _) =>
         {
@@ -53,7 +60,10 @@ public partial class MainWindow : Window
             Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE,
                 new IntPtr(ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE));
             AutoStartItem.IsChecked = IsAutoStartEnabled();
+            HookItem.IsChecked = HookBridge.IsInstalled();
             PlaceNearClock();
+            UpdateActivity();
+            _activityTimer.Start();
             _animTimer.Start();
             _placeTimer.Start();
             await RefreshAsync();
@@ -65,9 +75,9 @@ public partial class MainWindow : Window
 
     // ---------- Sprites ----------
 
-    private static BitmapSource[] LoadFrames(string file)
+    private static Anim LoadAnim(string name)
     {
-        var sheet = new BitmapImage(new Uri($"pack://application:,,,/Assets/{file}"));
+        var sheet = new BitmapImage(new Uri($"pack://application:,,,/Assets/{name}.png"));
         int h = sheet.PixelHeight, w = 24, count = sheet.PixelWidth / w;
         var frames = new BitmapSource[count];
         for (int i = 0; i < count; i++)
@@ -76,14 +86,75 @@ public partial class MainWindow : Window
             c.Freeze();
             frames[i] = c;
         }
-        return frames;
+
+        // durações por quadro exportadas pelo Aseprite (JSON array)
+        var durations = Enumerable.Repeat(TimeSpan.FromMilliseconds(180), count).ToArray();
+        try
+        {
+            var info = Application.GetResourceStream(new Uri($"pack://application:,,,/Assets/{name}.json"));
+            if (info is not null)
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(info.Stream);
+                int i = 0;
+                foreach (var f in doc.RootElement.GetProperty("frames").EnumerateArray())
+                {
+                    if (i >= count) break;
+                    if (f.TryGetProperty("duration", out var d)) durations[i] = TimeSpan.FromMilliseconds(d.GetInt32());
+                    i++;
+                }
+            }
+        }
+        catch { /* mantém 180 ms */ }
+        return new Anim(frames, durations);
     }
 
     private void Animate()
     {
-        var set = _last?.SessionActive == true && _error is null ? _working : _sleeping;
-        _frame = (_frame + 1) % set.Length;
-        Clawd.Source = set[_frame];
+        var anim = _anims[_activity.State];
+        _frame = (_frame + 1) % anim.Frames.Length;
+        Clawd.Source = anim.Frames[_frame];
+        _animTimer.Interval = anim.Durations[_frame];
+    }
+
+    private void UpdateActivity()
+    {
+        ActivityStatus next;
+        try { next = _monitor.Evaluate(); }
+        catch (Exception ex) { Debug("activity: " + ex.Message); return; }
+
+        if (next.State != _activity.State)
+        {
+            Debug($"clawd: {_activity.State} -> {next.State} ({next.Project})");
+            _activity = next;
+            _frame = -1;
+            Animate();
+        }
+        else
+        {
+            _activity = next;
+        }
+        RenderClawdText();
+    }
+
+    private void RenderClawdText()
+    {
+        var a = _activity;
+        string ago = a.LastActivityUtc is { } l ? Ago(DateTime.UtcNow - l) : "";
+        TipClawd.Text = a.State switch
+        {
+            ClawdState.Working => "🛠 Clawd está trabalhando" + (a.Project is { } p ? $" em {p}" : ""),
+            ClawdState.Waiting => $"❗❓ Claude aguarda sua resposta em {a.Project}",
+            ClawdState.Idle => $"🥱 Parado há {ago}",
+            _ => a.LastActivityUtc is null ? "💤 Dormindo" : $"💤 Dormindo — sem atividade há {ago}",
+        };
+    }
+
+    private static string Ago(TimeSpan d)
+    {
+        if (d.TotalMinutes < 1) return "menos de 1 min";
+        if (d.TotalHours < 1) return $"{(int)d.TotalMinutes} min";
+        if (d.TotalDays < 1) return $"{(int)d.TotalHours}h {d.Minutes:00}min";
+        return $"{(int)d.TotalDays}d {d.Hours}h";
     }
 
     // ---------- Dados ----------
@@ -192,7 +263,6 @@ public partial class MainWindow : Window
         var tray = Native.FindWindow("Shell_TrayWnd", null);
         if (tray == IntPtr.Zero || !Native.GetWindowRect(tray, out var tb)) return;
 
-        Debug($"tray={tb.Left},{tb.Top},{tb.Right},{tb.Bottom} fs={IsForegroundFullscreen()} aw={ActualWidth} ah={ActualHeight}");
         if (IsForegroundFullscreen())
         {
             if (IsVisible) Hide();
@@ -231,7 +301,6 @@ public partial class MainWindow : Window
             y = tb.Bottom - h - (int)(120 * scale);
         }
 
-        Debug($"place x={x} y={y} w={w} h={h}");
         Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0,
             Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
     }
@@ -267,6 +336,20 @@ public partial class MainWindow : Window
             k.SetValue(AppName, $"\"{Environment.ProcessPath}\"");
         else
             k.DeleteValue(AppName, false);
+    }
+
+    private void Hook_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (HookItem.IsChecked) HookBridge.Install(); else HookBridge.Uninstall();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Não foi possível alterar ~/.claude/settings.json:" + Environment.NewLine + ex.Message, "Claude Consumo",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        HookItem.IsChecked = HookBridge.IsInstalled();
     }
 
     private static bool IsAutoStartEnabled()

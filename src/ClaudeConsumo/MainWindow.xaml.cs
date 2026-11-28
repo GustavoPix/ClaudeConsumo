@@ -1,0 +1,277 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace ClaudeConsumo;
+
+public partial class MainWindow : Window
+{
+    private static readonly CultureInfo PtBr = new("pt-BR");
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string AppName = "ClaudeConsumo";
+
+    private static readonly TimeSpan PollNormal = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan PollBackoff = TimeSpan.FromMinutes(5);
+
+    private readonly UsageService _service = new();
+    private readonly DispatcherTimer _animTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private readonly DispatcherTimer _placeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+
+    private BitmapSource[] _working = [];
+    private BitmapSource[] _sleeping = [];
+    private int _frame;
+    private bool _busy;
+
+    private UsageSnapshot? _last;
+    private string? _error;
+    private IntPtr _hwnd;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        _working = LoadFrames("clawd_working.png");
+        _sleeping = LoadFrames("clawd_sleeping.png");
+        Clawd.Source = _sleeping[0];
+
+        ApplyTheme();
+        SystemEvents.UserPreferenceChanged += (_, _) => Dispatcher.Invoke(ApplyTheme);
+
+        _animTimer.Tick += (_, _) => Animate();
+        _placeTimer.Tick += (_, _) => { PlaceNearClock(); RenderTexts(); };
+        _pollTimer.Tick += async (_, _) => await RefreshAsync();
+
+        Loaded += async (_, _) =>
+        {
+            _hwnd = new WindowInteropHelper(this).Handle;
+            var ex = (long)Native.GetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE);
+            Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE,
+                new IntPtr(ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE));
+            AutoStartItem.IsChecked = IsAutoStartEnabled();
+            PlaceNearClock();
+            _animTimer.Start();
+            _placeTimer.Start();
+            await RefreshAsync();
+            _pollTimer.Start();
+        };
+        SizeChanged += (_, _) => PlaceNearClock();
+        Closed += (_, _) => _service.Dispose();
+    }
+
+    // ---------- Sprites ----------
+
+    private static BitmapSource[] LoadFrames(string file)
+    {
+        var sheet = new BitmapImage(new Uri($"pack://application:,,,/Assets/{file}"));
+        int h = sheet.PixelHeight, w = 24, count = sheet.PixelWidth / w;
+        var frames = new BitmapSource[count];
+        for (int i = 0; i < count; i++)
+        {
+            var c = new CroppedBitmap(sheet, new Int32Rect(i * w, 0, w, h));
+            c.Freeze();
+            frames[i] = c;
+        }
+        return frames;
+    }
+
+    private void Animate()
+    {
+        var set = _last?.SessionActive == true && _error is null ? _working : _sleeping;
+        _frame = (_frame + 1) % set.Length;
+        Clawd.Source = set[_frame];
+    }
+
+    // ---------- Dados ----------
+
+    private async Task RefreshAsync()
+    {
+        if (_busy) return;
+        _busy = true;
+        try
+        {
+            _last = await _service.FetchAsync();
+            _error = null;
+            _pollTimer.Interval = PollNormal;
+        }
+        catch (UsageException ex)
+        {
+            _error = ex.Message;
+            _pollTimer.Interval = ex.Message.Contains("429") ? PollBackoff : PollNormal;
+        }
+        catch (Exception ex)
+        {
+            _error = "Erro inesperado: " + ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+            Debug(_error is null ? $"ok 5h={_last?.FiveHour} 7d={_last?.SevenDay}" : "erro: " + _error.ReplaceLineEndings(" "));
+            RenderTexts();
+            Debug($"tooltip: {TipFiveUsage.Text} | {TipFiveReset.Text} | {TipWeekUsage.Text} | {TipWeekReset.Text} | {TipStatus.Text}");
+        }
+    }
+
+    private void RenderTexts()
+    {
+        var s = _last;
+        SetRow(FivePct, FiveBar, s?.FiveHour.Utilization, s is not null && _error is null);
+        SetRow(WeekPct, WeekBar, s?.SevenDay.Utilization, s is not null && _error is null);
+        if (_error is not null && s is null) { FivePct.Text = "!"; WeekPct.Text = "!"; }
+
+        TipFiveUsage.Text = s is null ? "—" : $"{s.FiveHour.Utilization:0}% usado";
+        TipFiveReset.Text = s is null ? "" :
+            s.FiveHour.ResetsAt is { } r5 && r5 > DateTimeOffset.Now
+                ? $"Reseta às {r5:HH:mm} ({Countdown(r5)})"
+                : "Sem sessão ativa — começa no próximo uso";
+        TipWeekUsage.Text = s is null ? "—" : $"{s.SevenDay.Utilization:0}% usado";
+        TipWeekReset.Text = s?.SevenDay.ResetsAt is { } r7
+            ? $"Reseta {r7.ToString("ddd, dd/MM 'às' HH:mm", PtBr)} ({Countdown(r7)})"
+            : "";
+
+        TipStatus.Text = _error is not null
+            ? "⚠ " + _error
+            : s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm:ss} · clique para atualizar";
+    }
+
+    private void SetRow(System.Windows.Controls.TextBlock pct, System.Windows.Controls.Border bar, double? value, bool ok)
+    {
+        if (value is not { } v || !ok && _last is null)
+        {
+            pct.Text = "--%";
+            bar.Width = 0;
+            return;
+        }
+        pct.Text = $"{v:0}%";
+        var clamped = Math.Clamp(v, 0, 100);
+        bar.Width = 34 * clamped / 100.0;
+        var brush = clamped >= 80 ? new SolidColorBrush(Color.FromRgb(0xE5, 0x53, 0x4B))
+                  : clamped >= 50 ? new SolidColorBrush(Color.FromRgb(0xE8, 0xA3, 0x3D))
+                  : new SolidColorBrush(Color.FromRgb(0xD9, 0x77, 0x57));
+        bar.Background = brush;
+        pct.Foreground = clamped >= 80 ? brush : (Brush)Foreground;
+    }
+
+    private static string Countdown(DateTimeOffset when)
+    {
+        var d = when - DateTimeOffset.Now;
+        if (d <= TimeSpan.Zero) return "agora";
+        if (d.TotalDays >= 1) return $"em {(int)d.TotalDays}d {d.Hours}h";
+        if (d.TotalHours >= 1) return $"em {(int)d.TotalHours}h {d.Minutes:00}min";
+        return $"em {Math.Max(1, (int)Math.Ceiling(d.TotalMinutes))}min";
+    }
+
+    // ---------- Tema ----------
+
+    private void ApplyTheme()
+    {
+        bool light = false;
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            light = k?.GetValue("SystemUsesLightTheme") is int v && v == 1;
+        }
+        catch { /* usa tema escuro */ }
+
+        var fg = light ? Color.FromRgb(0x1B, 0x1B, 0x1B) : Colors.White;
+        Foreground = new SolidColorBrush(fg);
+        FiveTrack.Background = WeekTrack.Background = new SolidColorBrush(fg);
+        RenderTexts();
+    }
+
+    // ---------- Posição ao lado do relógio ----------
+
+    private void PlaceNearClock()
+    {
+        if (_hwnd == IntPtr.Zero) return;
+
+        var tray = Native.FindWindow("Shell_TrayWnd", null);
+        if (tray == IntPtr.Zero || !Native.GetWindowRect(tray, out var tb)) return;
+
+        Debug($"tray={tb.Left},{tb.Top},{tb.Right},{tb.Bottom} fs={IsForegroundFullscreen()} aw={ActualWidth} ah={ActualHeight}");
+        if (IsForegroundFullscreen())
+        {
+            if (IsVisible) Hide();
+            return;
+        }
+        if (!IsVisible) Show();
+
+        double scale = Native.GetDpiForWindow(_hwnd) / 96.0;
+        if (scale <= 0) scale = 1;
+
+        // Altura igual à barra de tarefas (horizontal)
+        bool horizontal = tb.Width >= tb.Height;
+        double targetH = horizontal ? tb.Height / scale : 48;
+        if (Math.Abs(Height - targetH) > 0.5) Height = targetH;
+
+        int w = (int)Math.Ceiling(ActualWidth * scale);
+        int h = (int)Math.Ceiling(ActualHeight * scale);
+        if (w == 0 || h == 0) return;
+
+        int x, y;
+        var notify = Native.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+        if (horizontal && notify != IntPtr.Zero && Native.GetWindowRect(notify, out var nr) && nr.Width > 0)
+        {
+            x = nr.Left - w - (int)(4 * scale);
+            y = tb.Top + (tb.Height - h) / 2;
+        }
+        else if (horizontal)
+        {
+            x = tb.Right - w - (int)(260 * scale);
+            y = tb.Top + (tb.Height - h) / 2;
+        }
+        else
+        {
+            // barra vertical: logo acima do relógio
+            x = tb.Left + (tb.Width - w) / 2;
+            y = tb.Bottom - h - (int)(120 * scale);
+        }
+
+        Debug($"place x={x} y={y} w={w} h={h}");
+        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0,
+            Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+    }
+
+    private static readonly bool DebugOn = Environment.GetEnvironmentVariable("CLAUDECONSUMO_DEBUG") == "1";
+    private static void Debug(string msg)
+    {
+        if (!DebugOn) return;
+        try { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ClaudeConsumo.log"), $"{DateTime.Now:HH:mm:ss} {msg}" + Environment.NewLine); } catch { }
+    }
+
+    private bool IsForegroundFullscreen()
+    {
+        // Mesmo critério que o Windows usa para silenciar notificações:
+        // 3 = jogo D3D em tela cheia, 4 = modo apresentação. (2 = "ocupado" dispara
+        // com janelas comuns que cobrem o monitor, então é ignorado.)
+        if (Native.SHQueryUserNotificationState(out int state) != 0) return false;
+        return state is 3 or 4;
+    }
+
+    // ---------- Interação ----------
+
+    private async void Root_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => await RefreshAsync();
+
+    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+
+    private void Exit_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void AutoStart_Click(object sender, RoutedEventArgs e)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(RunKey);
+        if (AutoStartItem.IsChecked)
+            k.SetValue(AppName, $"\"{Environment.ProcessPath}\"");
+        else
+            k.DeleteValue(AppName, false);
+    }
+
+    private static bool IsAutoStartEnabled()
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(RunKey);
+        return k?.GetValue(AppName) is string;
+    }
+}

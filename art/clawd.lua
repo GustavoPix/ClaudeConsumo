@@ -89,7 +89,7 @@ end, "clawd_working")
 
 -- Parado: em pé, piscando de vez em quando e bocejando
 --  1 olhos abertos | 2 piscada | 3 abertos | 4 olhos fechando + boca pequena
---  5-6 bocejo grande (corpo estica, braços sobem) | 7 boca pequena | 8 abertos | 9 piscada | 10 abertos
+--  5-6 bocejo grande (corpo estica) | 7 boca pequena | 8 abertos | 9 piscada | 10 abertos
 local idleDur = {1400, 120, 1600, 220, 450, 700, 220, 1200, 120, 900}
 newSheet(idleDur, function(img, f)
   local x0 = 4
@@ -97,12 +97,8 @@ newSheet(idleDur, function(img, f)
   local yawnSmall = (f == 4 or f == 7)
   local stretch = yawnBig and 1 or 0
   standing(img, x0, stretch)
-  -- braços
-  if yawnBig then
-    rect(img, x0 - 1, 1, 1, 5, ORANGE); rect(img, x0 + 16, 1, 1, 5, ORANGE)
-  else
-    rect(img, x0 - 2, 10, 2, 2, ORANGE); rect(img, x0 + 16, 10, 2, 2, ORANGE)
-  end
+  -- braços (ficam ao lado do corpo, inclusive no bocejo)
+  rect(img, x0 - 2, 10, 2, 2, ORANGE); rect(img, x0 + 16, 10, 2, 2, ORANGE)
   -- olhos
   if f == 2 or f == 9 or yawnBig then
     rect(img, x0 + 3, 9, 2, 1, EYE); rect(img, x0 + 11, 9, 2, 1, EYE)

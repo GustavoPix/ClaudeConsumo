@@ -10,9 +10,12 @@ public sealed record UsageWindow(double Utilization, DateTimeOffset? ResetsAt);
 
 public sealed record UsageSnapshot(UsageWindow FiveHour, UsageWindow SevenDay, DateTimeOffset FetchedAt);
 
-public sealed class UsageException(string message, bool authProblem = false) : Exception(message)
+public sealed class UsageException(string message, bool authProblem = false, TimeSpan? retryAfter = null) : Exception(message)
 {
     public bool AuthProblem { get; } = authProblem;
+    /// <summary>Preenchido em respostas 429: quanto esperar antes de consultar de novo.</summary>
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+    public bool RateLimited => RetryAfter is not null;
 }
 
 /// <summary>
@@ -137,7 +140,12 @@ public sealed class UsageService : IDisposable
             if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 throw new UsageException("Token recusado (401).\nUse o Claude Code para renovar o login.", true);
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
-                throw new UsageException("Muitas consultas (429). Tentando de novo em breve.");
+            {
+                var ra = resp.Headers.RetryAfter;
+                TimeSpan wait = ra?.Delta
+                    ?? (ra?.Date is { } d ? d - DateTimeOffset.UtcNow : TimeSpan.Zero);
+                throw new UsageException("Limite de consultas da API atingido (429).", retryAfter: wait < TimeSpan.Zero ? TimeSpan.Zero : wait);
+            }
             if (!resp.IsSuccessStatusCode)
                 throw new UsageException($"Erro da API: {(int)resp.StatusCode}.");
 

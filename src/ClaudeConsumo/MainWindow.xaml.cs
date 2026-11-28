@@ -15,15 +15,20 @@ public partial class MainWindow : Window
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppName = "ClaudeConsumo";
 
-    private static readonly TimeSpan PollNormal = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan PollBackoff = TimeSpan.FromMinutes(5);
+    /// <summary>Intervalo normal entre consultas à API de uso.</summary>
+    private static readonly TimeSpan PollNormal = TimeSpan.FromMinutes(5);
+    /// <summary>Espera após um 429 sem Retry-After; dobra a cada 429 seguido, até o teto.</summary>
+    private static readonly TimeSpan BackoffStart = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan BackoffMax = TimeSpan.FromMinutes(30);
+    /// <summary>Intervalo mínimo entre consultas pedidas por clique.</summary>
+    private static readonly TimeSpan ManualMinGap = TimeSpan.FromSeconds(30);
 
     private readonly UsageService _service = new();
     private readonly ActivityMonitor _monitor = new();
     private readonly DispatcherTimer _animTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private readonly DispatcherTimer _activityTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _placeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+    private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(15) };
 
     private sealed record Anim(BitmapSource[] Frames, TimeSpan[] Durations);
 
@@ -34,6 +39,9 @@ public partial class MainWindow : Window
 
     private UsageSnapshot? _last;
     private string? _error;
+    private DateTimeOffset _lastRequest = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
+    private TimeSpan _backoff = TimeSpan.Zero;
     private IntPtr _hwnd;
 
     public MainWindow()
@@ -50,7 +58,7 @@ public partial class MainWindow : Window
 
         _animTimer.Tick += (_, _) => Animate();
         _placeTimer.Tick += (_, _) => { PlaceNearClock(); RenderTexts(); };
-        _pollTimer.Tick += async (_, _) => await RefreshAsync();
+        _pollTimer.Tick += async (_, _) => { if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync(); };
         _activityTimer.Tick += (_, _) => UpdateActivity();
 
         Loaded += async (_, _) =>
@@ -159,31 +167,50 @@ public partial class MainWindow : Window
 
     // ---------- Dados ----------
 
-    private async Task RefreshAsync()
+    private async Task RefreshAsync(bool manual = false)
     {
         if (_busy) return;
+        var now = DateTimeOffset.Now;
+        // Clique não fura o Retry-After nem consulta mais de uma vez a cada 30 s
+        if (manual && (now < _nextPoll && _backoff > TimeSpan.Zero || now - _lastRequest < ManualMinGap))
+        {
+            RenderTexts();
+            return;
+        }
+
         _busy = true;
+        _lastRequest = now;
         try
         {
             _last = await _service.FetchAsync();
             _error = null;
-            _pollTimer.Interval = PollNormal;
+            _backoff = TimeSpan.Zero;
+            _nextPoll = DateTimeOffset.Now + PollNormal;
+        }
+        catch (UsageException ex) when (ex.RateLimited)
+        {
+            _backoff = _backoff == TimeSpan.Zero ? BackoffStart
+                : TimeSpan.FromTicks(Math.Min(_backoff.Ticks * 2, BackoffMax.Ticks));
+            var wait = ex.RetryAfter > _backoff ? ex.RetryAfter.Value : _backoff;
+            _nextPoll = DateTimeOffset.Now + wait;
+            _error = ex.Message;
+            Debug($"429 retry-after={ex.RetryAfter?.TotalSeconds}s esperando {wait.TotalSeconds}s");
         }
         catch (UsageException ex)
         {
             _error = ex.Message;
-            _pollTimer.Interval = ex.Message.Contains("429") ? PollBackoff : PollNormal;
+            _nextPoll = DateTimeOffset.Now + PollNormal;
         }
         catch (Exception ex)
         {
             _error = "Erro inesperado: " + ex.Message;
+            _nextPoll = DateTimeOffset.Now + PollNormal;
         }
         finally
         {
             _busy = false;
             Debug(_error is null ? $"ok 5h={_last?.FiveHour} 7d={_last?.SevenDay}" : "erro: " + _error.ReplaceLineEndings(" "));
             RenderTexts();
-            Debug($"tooltip: {TipFiveUsage.Text} | {TipFiveReset.Text} | {TipWeekUsage.Text} | {TipWeekReset.Text} | {TipStatus.Text}");
         }
     }
 
@@ -204,9 +231,17 @@ public partial class MainWindow : Window
             ? $"Reseta {r7.ToString("ddd, dd/MM 'às' HH:mm", PtBr)} ({Countdown(r7)})"
             : "";
 
-        TipStatus.Text = _error is not null
-            ? "⚠ " + _error
-            : s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm:ss} · clique para atualizar";
+        var next = _nextPoll > DateTimeOffset.Now ? $"próxima consulta às {_nextPoll:HH:mm}" : "consultando…";
+        if (_error is not null)
+        {
+            TipStatus.Text = s is null
+                ? $"⚠ {_error}{Environment.NewLine}{next}"
+                : $"⚠ {_error} Mostrando dados de {s.FetchedAt:HH:mm}; {next}.";
+        }
+        else
+        {
+            TipStatus.Text = s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm} · {next}";
+        }
     }
 
     private void SetRow(System.Windows.Controls.TextBlock pct, System.Windows.Controls.Border bar, double? value, bool ok)
@@ -259,6 +294,9 @@ public partial class MainWindow : Window
     private void PlaceNearClock()
     {
         if (_hwnd == IntPtr.Zero) return;
+        // Com o menu ou o tooltip abertos, não reafirma o "sempre no topo": senão o widget
+        // passa por cima do popup (ambos são janelas topmost).
+        if (Root.ContextMenu?.IsOpen == true || Tip.IsOpen) return;
 
         var tray = Native.FindWindow("Shell_TrayWnd", null);
         if (tray == IntPtr.Zero || !Native.GetWindowRect(tray, out var tb)) return;
@@ -323,9 +361,9 @@ public partial class MainWindow : Window
 
     // ---------- Interação ----------
 
-    private async void Root_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => await RefreshAsync();
+    private async void Root_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => await RefreshAsync(manual: true);
 
-    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync(manual: true);
 
     private void Exit_Click(object sender, RoutedEventArgs e) => Close();
 

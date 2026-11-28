@@ -25,7 +25,7 @@ Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra,
   > Sessão (5h): 57% usado — Reseta às 23:00 (em 3h 05min)
   > Semanal: 28% usado — Reseta dom., 29/11 às 19:00 (em 23h 05min)
 - **Cores por nível**: a barra fica laranja normalmente, âmbar a partir de 50% e vermelha a partir de 80%.
-- **Atualização automática** a cada 60 s. Um clique atualiza na hora.
+- **Atualização automática** a cada 5 min. Um clique atualiza na hora (no máximo uma vez a cada 30 s). Se a API responder 429 (limite de consultas), o widget mantém os últimos dados e espera 5, 10, 20 e até 30 min antes de tentar de novo, ou o tempo indicado em `Retry-After`.
 - **Menu do botão direito**: Atualizar agora, Iniciar com o Windows, Avisar quando o Claude pedir permissão, Sair.
 - Acompanha o **tema claro/escuro** do Windows, se adapta ao **DPI** e se esconde em jogos de tela cheia e no modo apresentação.
 - Roda em **instância única**, sem ícone na barra e sem roubar o foco.

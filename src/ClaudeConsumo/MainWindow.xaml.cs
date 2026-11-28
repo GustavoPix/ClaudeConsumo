@@ -15,13 +15,17 @@ public partial class MainWindow : Window
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppName = "ClaudeConsumo";
 
+    // O endpoint de uso tem um limite de consultas apertado e compartilhado com o próprio
+    // Claude Code (CLI, app desktop, sessões remotas) que usam o mesmo login. Por isso o
+    // widget consulta pouco e aproveita o cache que o Claude Code grava em ~/.claude.json.
+
     /// <summary>Intervalo normal entre consultas à API de uso.</summary>
-    private static readonly TimeSpan PollNormal = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PollNormal = TimeSpan.FromMinutes(10);
     /// <summary>Espera após um 429 sem Retry-After; dobra a cada 429 seguido, até o teto.</summary>
-    private static readonly TimeSpan BackoffStart = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan BackoffStart = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan BackoffMax = TimeSpan.FromMinutes(30);
     /// <summary>Intervalo mínimo entre consultas pedidas por clique.</summary>
-    private static readonly TimeSpan ManualMinGap = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan ManualMinGap = TimeSpan.FromMinutes(2);
 
     private readonly UsageService _service = new();
     private readonly ActivityMonitor _monitor = new();
@@ -42,11 +46,13 @@ public partial class MainWindow : Window
     private DateTimeOffset _lastRequest = DateTimeOffset.MinValue;
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
     private TimeSpan _backoff = TimeSpan.Zero;
+    private bool _rateLimited;
     private IntPtr _hwnd;
 
     public MainWindow()
     {
         InitializeComponent();
+        if (DebugOn) UsageService.Log = Debug;
         _anims[ClawdState.Working] = LoadAnim("clawd_working");
         _anims[ClawdState.Idle] = LoadAnim("clawd_idle");
         _anims[ClawdState.Waiting] = LoadAnim("clawd_waiting");
@@ -58,7 +64,11 @@ public partial class MainWindow : Window
 
         _animTimer.Tick += (_, _) => Animate();
         _placeTimer.Tick += (_, _) => { PlaceNearClock(); RenderTexts(); };
-        _pollTimer.Tick += async (_, _) => { if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync(); };
+        _pollTimer.Tick += async (_, _) =>
+        {
+            AdoptClaudeCodeCache();
+            if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync();
+        };
         _activityTimer.Tick += (_, _) => UpdateActivity();
 
         Loaded += async (_, _) =>
@@ -74,7 +84,17 @@ public partial class MainWindow : Window
             _activityTimer.Start();
             _animTimer.Start();
             _placeTimer.Start();
-            await RefreshAsync();
+
+            // Retoma o estado salvo: reiniciar o widget não gera uma consulta extra
+            if (UsageCache.Load() is { } st)
+            {
+                _last = st.Snapshot;
+                _nextPoll = st.NextPoll;
+                _backoff = st.Backoff;
+            }
+            AdoptClaudeCodeCache();
+            RenderTexts();
+            if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync();
             _pollTimer.Start();
         };
         SizeChanged += (_, _) => PlaceNearClock();
@@ -171,7 +191,7 @@ public partial class MainWindow : Window
     {
         if (_busy) return;
         var now = DateTimeOffset.Now;
-        // Clique não fura o Retry-After nem consulta mais de uma vez a cada 30 s
+        // Clique não fura a espera após um 429 nem consulta mais de uma vez a cada 2 min
         if (manual && (now < _nextPoll && _backoff > TimeSpan.Zero || now - _lastRequest < ManualMinGap))
         {
             RenderTexts();
@@ -184,6 +204,7 @@ public partial class MainWindow : Window
         {
             _last = await _service.FetchAsync();
             _error = null;
+            _rateLimited = false;
             _backoff = TimeSpan.Zero;
             _nextPoll = DateTimeOffset.Now + PollNormal;
         }
@@ -194,11 +215,13 @@ public partial class MainWindow : Window
             var wait = ex.RetryAfter > _backoff ? ex.RetryAfter.Value : _backoff;
             _nextPoll = DateTimeOffset.Now + wait;
             _error = ex.Message;
+            _rateLimited = true;
             Debug($"429 retry-after={ex.RetryAfter?.TotalSeconds}s esperando {wait.TotalSeconds}s");
         }
         catch (UsageException ex)
         {
             _error = ex.Message;
+            _rateLimited = false;
             _nextPoll = DateTimeOffset.Now + PollNormal;
         }
         catch (Exception ex)
@@ -210,29 +233,63 @@ public partial class MainWindow : Window
         {
             _busy = false;
             Debug(_error is null ? $"ok 5h={_last?.FiveHour} 7d={_last?.SevenDay}" : "erro: " + _error.ReplaceLineEndings(" "));
+            Debug($"próxima consulta às {_nextPoll:HH:mm:ss} (backoff {_backoff.TotalMinutes} min)");
+            UsageCache.Save(new UsageCache.State(_last, _nextPoll, _backoff));
             RenderTexts();
         }
     }
 
+    /// <summary>
+    /// Usa o uso que o Claude Code acabou de consultar (cache em ~/.claude.json) quando é mais
+    /// recente que o nosso, sem gastar uma consulta, e adia a próxima consulta do widget.
+    /// </summary>
+    private void AdoptClaudeCodeCache()
+    {
+        if (UsageCache.ReadClaudeCodeCache() is not { } cc) return;
+        if (_last is not null && cc.FetchedAt <= _last.FetchedAt) return;
+        if (DateTimeOffset.Now - cc.FetchedAt > PollNormal * 3) return; // velho demais
+
+        _last = cc;
+        _error = null;
+        _rateLimited = false;
+        var next = cc.FetchedAt + PollNormal;
+        if (next > _nextPoll) _nextPoll = next;
+        Debug($"usando cache do Claude Code de {cc.FetchedAt:HH:mm:ss}");
+        UsageCache.Save(new UsageCache.State(_last, _nextPoll, _backoff));
+        RenderTexts();
+    }
+
+    /// <summary>Se o horário de reset já passou, o uso daquela janela voltou a zero.</summary>
+    private static double Effective(UsageWindow w) =>
+        w.ResetsAt is { } r && r <= DateTimeOffset.Now ? 0 : w.Utilization;
+
     private void RenderTexts()
     {
         var s = _last;
-        SetRow(FivePct, FiveBar, s?.FiveHour.Utilization, s is not null && _error is null);
-        SetRow(WeekPct, WeekBar, s?.SevenDay.Utilization, s is not null && _error is null);
+        SetRow(FivePct, FiveBar, s is null ? null : Effective(s.FiveHour), s is not null);
+        SetRow(WeekPct, WeekBar, s is null ? null : Effective(s.SevenDay), s is not null);
         if (_error is not null && s is null) { FivePct.Text = "!"; WeekPct.Text = "!"; }
 
-        TipFiveUsage.Text = s is null ? "—" : $"{s.FiveHour.Utilization:0}% usado";
+        TipFiveUsage.Text = s is null ? "—" : $"{Effective(s.FiveHour):0}% usado";
         TipFiveReset.Text = s is null ? "" :
             s.FiveHour.ResetsAt is { } r5 && r5 > DateTimeOffset.Now
                 ? $"Reseta às {r5:HH:mm} ({Countdown(r5)})"
                 : "Sem sessão ativa — começa no próximo uso";
-        TipWeekUsage.Text = s is null ? "—" : $"{s.SevenDay.Utilization:0}% usado";
+        TipWeekUsage.Text = s is null ? "—" : $"{Effective(s.SevenDay):0}% usado";
         TipWeekReset.Text = s?.SevenDay.ResetsAt is { } r7
             ? $"Reseta {r7.ToString("ddd, dd/MM 'às' HH:mm", PtBr)} ({Countdown(r7)})"
             : "";
 
         var next = _nextPoll > DateTimeOffset.Now ? $"próxima consulta às {_nextPoll:HH:mm}" : "consultando…";
-        if (_error is not null)
+        var via = s?.Source == "Claude Code" ? " (via Claude Code)" : "";
+        if (_error is not null && _rateLimited)
+        {
+            // Não é o limite do plano: é a API pedindo menos consultas
+            TipStatus.Text = s is null
+                ? $"A API de uso está limitando consultas; {next}."
+                : $"Dados de {s.FetchedAt:HH:mm}{via}. A API de uso pediu um intervalo maior entre consultas; {next}.";
+        }
+        else if (_error is not null)
         {
             TipStatus.Text = s is null
                 ? $"⚠ {_error}{Environment.NewLine}{next}"
@@ -240,7 +297,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            TipStatus.Text = s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm} · {next}";
+            TipStatus.Text = s is null ? "Carregando…" : $"Atualizado às {s.FetchedAt:HH:mm}{via} · {next}";
         }
     }
 

@@ -8,7 +8,8 @@ namespace ClaudeConsumo;
 
 public sealed record UsageWindow(double Utilization, DateTimeOffset? ResetsAt);
 
-public sealed record UsageSnapshot(UsageWindow FiveHour, UsageWindow SevenDay, DateTimeOffset FetchedAt);
+/// <param name="Source">"API" (consulta do widget) ou "Claude Code" (cache gravado pelo próprio Claude Code).</param>
+public sealed record UsageSnapshot(UsageWindow FiveHour, UsageWindow SevenDay, DateTimeOffset FetchedAt, string Source = "API");
 
 public sealed class UsageException(string message, bool authProblem = false, TimeSpan? retryAfter = null) : Exception(message)
 {
@@ -115,6 +116,11 @@ public sealed class UsageService : IDisposable
         }
     }
 
+    /// <summary>Diagnóstico opcional (CLAUDECONSUMO_DEBUG=1): status, cabeçalhos e corpo das respostas de erro.</summary>
+    public static Action<string>? Log { get; set; }
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+
     private async Task<UsageSnapshot> FetchOnceAsync(CancellationToken ct)
     {
         var token = ReadAccessToken();
@@ -137,6 +143,15 @@ public sealed class UsageService : IDisposable
 
         using (resp)
         {
+            if (Log is { } log)
+            {
+                var headers = string.Join("; ", resp.Headers.Concat(resp.Content.Headers)
+                    .Where(h => !h.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase))
+                    .Select(h => $"{h.Key}={string.Join(",", h.Value)}"));
+                var body = resp.IsSuccessStatusCode ? "" : " body=" + Truncate(await resp.Content.ReadAsStringAsync(ct), 400);
+                log($"GET usage -> {(int)resp.StatusCode} {headers}{body}");
+            }
+
             if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 throw new UsageException("Token recusado (401).\nUse o Claude Code para renovar o login.", true);
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
@@ -156,7 +171,7 @@ public sealed class UsageService : IDisposable
         }
     }
 
-    private static UsageWindow ParseWindow(JsonElement root, string name)
+    internal static UsageWindow ParseWindow(JsonElement root, string name)
     {
         if (!root.TryGetProperty(name, out var w) || w.ValueKind != JsonValueKind.Object)
             return new UsageWindow(0, null);

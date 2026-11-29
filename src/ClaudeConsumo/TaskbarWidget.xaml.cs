@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -9,7 +10,11 @@ using Microsoft.Win32;
 
 namespace ClaudeConsumo;
 
-public partial class MainWindow : Window
+/// <summary>
+/// Conteúdo do widget (Clawd + barras de uso). É hospedado como janela filha da barra de
+/// tarefas pelo <see cref="TaskbarHost"/>, que cuida da posição.
+/// </summary>
+public partial class TaskbarWidget : UserControl
 {
     private static readonly CultureInfo PtBr = new("pt-BR");
 
@@ -29,7 +34,7 @@ public partial class MainWindow : Window
     private readonly ActivityMonitor _monitor = new();
     private readonly DispatcherTimer _animTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private readonly DispatcherTimer _activityTimer = new() { Interval = TimeSpan.FromSeconds(2) };
-    private readonly DispatcherTimer _placeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _textTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(15) };
 
     private sealed record Anim(BitmapSource[] Frames, TimeSpan[] Durations);
@@ -45,9 +50,15 @@ public partial class MainWindow : Window
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
     private TimeSpan _backoff = TimeSpan.Zero;
     private bool _rateLimited;
-    private IntPtr _hwnd;
+    private bool _started;
 
-    public MainWindow()
+    /// <summary>HWND da janela filha que hospeda o widget (muda se o Explorer reiniciar).</summary>
+    public Func<IntPtr> HostHwnd { get; set; } = () => IntPtr.Zero;
+
+    /// <summary>Disparado quando o usuário troca a posição (esquerda/direita) no menu.</summary>
+    public event Action? PositionChanged;
+
+    public TaskbarWidget()
     {
         InitializeComponent();
         if (DebugOn) UsageService.Log = Debug;
@@ -61,7 +72,7 @@ public partial class MainWindow : Window
         SystemEvents.UserPreferenceChanged += (_, _) => Dispatcher.Invoke(ApplyTheme);
 
         _animTimer.Tick += (_, _) => Animate();
-        _placeTimer.Tick += (_, _) => { PlaceNearClock(); RenderTexts(); };
+        _textTimer.Tick += (_, _) => RenderTexts();
         _pollTimer.Tick += async (_, _) =>
         {
             AdoptClaudeCodeCache();
@@ -69,12 +80,15 @@ public partial class MainWindow : Window
         };
         _activityTimer.Tick += (_, _) => UpdateActivity();
 
-        Loaded += async (_, _) =>
+        UpdatePositionChecks();
+    }
+
+    /// <summary>Inicia timers e a primeira consulta. Chamado uma única vez pelo app.</summary>
+    public async void Start()
+    {
+        if (_started) return;
+        _started = true;
         {
-            _hwnd = new WindowInteropHelper(this).Handle;
-            var ex = (long)Native.GetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE);
-            Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE,
-                new IntPtr(ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE));
             // Atalho no Menu Iniciar + atualiza a inicialização com o Windows (em segundo plano)
             _ = Task.Run(() =>
             {
@@ -85,11 +99,10 @@ public partial class MainWindow : Window
             });
             HookItem.IsChecked = HookBridge.IsInstalled();
             SetupMenuWatch();
-            PlaceNearClock();
             UpdateActivity();
             _activityTimer.Start();
             _animTimer.Start();
-            _placeTimer.Start();
+            _textTimer.Start();
 
             // Retoma o estado salvo: reiniciar o widget não gera uma consulta extra
             if (UsageCache.Load() is { } st)
@@ -102,9 +115,17 @@ public partial class MainWindow : Window
             RenderTexts();
             if (DateTimeOffset.Now >= _nextPoll) await RefreshAsync();
             _pollTimer.Start();
-        };
-        SizeChanged += (_, _) => PlaceNearClock();
-        Closed += (_, _) => _service.Dispose();
+        }
+    }
+
+    public void Stop()
+    {
+        _animTimer.Stop();
+        _activityTimer.Stop();
+        _textTimer.Stop();
+        _pollTimer.Stop();
+        _menuWatch.Stop();
+        _service.Dispose();
     }
 
     // ---------- Sprites ----------
@@ -352,77 +373,26 @@ public partial class MainWindow : Window
         RenderTexts();
     }
 
-    // ---------- Posição ao lado do relógio ----------
+    // ---------- Posição na barra de tarefas ----------
 
-    private void PlaceNearClock()
+    private void UpdatePositionChecks()
     {
-        if (_hwnd == IntPtr.Zero) return;
-
-        var tray = Native.FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero || !Native.GetWindowRect(tray, out var tb)) return;
-
-        if (IsForegroundFullscreen())
-        {
-            if (IsVisible) Hide();
-            return;
-        }
-        if (!IsVisible) Show();
-
-        double scale = Native.GetDpiForWindow(_hwnd) / 96.0;
-        if (scale <= 0) scale = 1;
-
-        // Altura igual à barra de tarefas (horizontal)
-        bool horizontal = tb.Width >= tb.Height;
-        double targetH = horizontal ? tb.Height / scale : 48;
-        if (Math.Abs(Height - targetH) > 0.5) Height = targetH;
-
-        int w = (int)Math.Ceiling(ActualWidth * scale);
-        int h = (int)Math.Ceiling(ActualHeight * scale);
-        if (w == 0 || h == 0) return;
-
-        int x, y;
-        var notify = Native.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
-        if (horizontal && notify != IntPtr.Zero && Native.GetWindowRect(notify, out var nr) && nr.Width > 0)
-        {
-            x = nr.Left - w - (int)(4 * scale);
-            y = tb.Top + (tb.Height - h) / 2;
-        }
-        else if (horizontal)
-        {
-            x = tb.Right - w - (int)(260 * scale);
-            y = tb.Top + (tb.Height - h) / 2;
-        }
-        else
-        {
-            // barra vertical: logo acima do relógio
-            x = tb.Left + (tb.Width - w) / 2;
-            y = tb.Bottom - h - (int)(120 * scale);
-        }
-
-        // A barra de tarefas se reposiciona no topo de tempos em tempos, então o widget
-        // reafirma o "sempre no topo" a cada segundo. Com o menu ou o tooltip abertos, ele
-        // fica logo abaixo do popup (que vai para o topo), para não cobri-lo nem sumir
-        // atrás da barra.
-        const uint flags = Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW;
-        if (OpenPopupHwnd() is { } popup && popup != IntPtr.Zero)
-        {
-            Native.SetWindowPos(popup, Native.HWND_TOPMOST, 0, 0, 0, 0,
-                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-            Native.SetWindowPos(_hwnd, popup, x, y, 0, 0, flags);
-        }
-        else
-        {
-            Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, 0, 0, flags);
-        }
+        var left = AppSettings.Current.Position == WidgetPosition.Left;
+        PosLeftItem.IsChecked = left;
+        PosRightItem.IsChecked = !left;
     }
 
-    /// <summary>Janela do menu de contexto ou do tooltip, se algum estiver aberto.</summary>
-    private IntPtr? OpenPopupHwnd()
+    private void SetPosition(WidgetPosition pos)
     {
-        if (Root.ContextMenu is { IsOpen: true } menu) return HwndOf(menu);
-        if (Tip.IsOpen) return HwndOf(Tip);
-        return null;
+        AppSettings.Current = AppSettings.Current with { Position = pos };
+        AppSettings.Save();
+        UpdatePositionChecks();
+        PositionChanged?.Invoke();
     }
+
+    private void PosLeft_Click(object sender, RoutedEventArgs e) => SetPosition(WidgetPosition.Left);
+
+    private void PosRight_Click(object sender, RoutedEventArgs e) => SetPosition(WidgetPosition.Right);
 
     private static IntPtr HwndOf(Visual v) =>
         (PresentationSource.FromVisual(v) as HwndSource)?.Handle ?? IntPtr.Zero;
@@ -443,7 +413,6 @@ public partial class MainWindow : Window
         {
             _menuButtonWasDown = AnyMouseButtonDown(); // ignora o clique que abriu o menu
             _menuWatch.Start();
-            PlaceNearClock();
         };
         menu.Closed += (_, _) => { _menuWatch.Stop(); Debug("menu: fechado"); };
         _menuWatch.Tick += (_, _) =>
@@ -454,7 +423,9 @@ public partial class MainWindow : Window
             if (!pressed || !menu.IsOpen) return;
 
             Native.GetCursorPos(out var pt);
-            if (Inside(HwndOf(menu), pt) || Inside(_hwnd, pt)) return;
+            // Menu, submenus (cada um é uma janela popup própria) e o widget são todos
+            // janelas deste processo: só fecha se o clique caiu em janela de outro app.
+            if (IsOwnWindowAt(pt)) return;
             Debug($"menu: clique fora em {pt.X},{pt.Y} — fechando");
             menu.IsOpen = false;
         };
@@ -465,24 +436,21 @@ public partial class MainWindow : Window
         (Native.GetAsyncKeyState(Native.VK_RBUTTON) & 0x8000) != 0 ||
         (Native.GetAsyncKeyState(Native.VK_MBUTTON) & 0x8000) != 0;
 
-    private static bool Inside(IntPtr hwnd, Native.POINT pt) =>
-        hwnd != IntPtr.Zero && Native.GetWindowRect(hwnd, out var r) &&
-        pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom;
+    private static readonly uint OwnPid = (uint)Environment.ProcessId;
+
+    private static bool IsOwnWindowAt(Native.POINT pt)
+    {
+        var hwnd = Native.WindowFromPoint(pt);
+        if (hwnd == IntPtr.Zero) return false;
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        return pid == OwnPid;
+    }
 
     private static readonly bool DebugOn = Environment.GetEnvironmentVariable("CLAUDECONSUMO_DEBUG") == "1";
-    private static void Debug(string msg)
+    internal static void Debug(string msg)
     {
         if (!DebugOn) return;
         try { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ClaudeConsumo.log"), $"{DateTime.Now:HH:mm:ss} {msg}" + Environment.NewLine); } catch { }
-    }
-
-    private bool IsForegroundFullscreen()
-    {
-        // Mesmo critério que o Windows usa para silenciar notificações:
-        // 3 = jogo D3D em tela cheia, 4 = modo apresentação. (2 = "ocupado" dispara
-        // com janelas comuns que cobrem o monitor, então é ignorado.)
-        if (Native.SHQueryUserNotificationState(out int state) != 0) return false;
-        return state is 3 or 4;
     }
 
     // ---------- Interação ----------
@@ -491,7 +459,7 @@ public partial class MainWindow : Window
 
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync(manual: true);
 
-    private void Exit_Click(object sender, RoutedEventArgs e) => Close();
+    private void Exit_Click(object sender, RoutedEventArgs e) => Application.Current.Shutdown();
 
     private async void AutoStart_Click(object sender, RoutedEventArgs e)
     {

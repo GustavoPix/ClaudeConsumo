@@ -12,8 +12,6 @@ namespace ClaudeConsumo;
 public partial class MainWindow : Window
 {
     private static readonly CultureInfo PtBr = new("pt-BR");
-    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string AppName = "ClaudeConsumo";
 
     // O endpoint de uso tem um limite de consultas apertado e compartilhado com o próprio
     // Claude Code (CLI, app desktop, sessões remotas) que usam o mesmo login. Por isso o
@@ -77,7 +75,14 @@ public partial class MainWindow : Window
             var ex = (long)Native.GetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE);
             Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE,
                 new IntPtr(ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE));
-            AutoStartItem.IsChecked = IsAutoStartEnabled();
+            // Atalho no Menu Iniciar + atualiza a inicialização com o Windows (em segundo plano)
+            _ = Task.Run(() =>
+            {
+                StartupManager.EnsureStartMenuShortcut();
+                StartupManager.Refresh();
+                var on = StartupManager.IsEnabled();
+                Dispatcher.Invoke(() => AutoStartItem.IsChecked = on);
+            });
             HookItem.IsChecked = HookBridge.IsInstalled();
             SetupMenuWatch();
             PlaceNearClock();
@@ -488,13 +493,19 @@ public partial class MainWindow : Window
 
     private void Exit_Click(object sender, RoutedEventArgs e) => Close();
 
-    private void AutoStart_Click(object sender, RoutedEventArgs e)
+    private async void AutoStart_Click(object sender, RoutedEventArgs e)
     {
-        using var k = Registry.CurrentUser.CreateSubKey(RunKey);
-        if (AutoStartItem.IsChecked)
-            k.SetValue(AppName, $"\"{Environment.ProcessPath}\"");
-        else
-            k.DeleteValue(AppName, false);
+        bool enable = AutoStartItem.IsChecked;
+        try
+        {
+            await Task.Run(() => { if (enable) StartupManager.Enable(); else StartupManager.Disable(); });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Não foi possível alterar a inicialização com o Windows:" + Environment.NewLine + ex.Message,
+                "Claude Consumo", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        AutoStartItem.IsChecked = await Task.Run(StartupManager.IsEnabled);
     }
 
     private void Hook_Click(object sender, RoutedEventArgs e)
@@ -511,9 +522,4 @@ public partial class MainWindow : Window
         HookItem.IsChecked = HookBridge.IsInstalled();
     }
 
-    private static bool IsAutoStartEnabled()
-    {
-        using var k = Registry.CurrentUser.OpenSubKey(RunKey);
-        return k?.GetValue(AppName) is string;
-    }
 }

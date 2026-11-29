@@ -1,6 +1,6 @@
 # Claude Consumo
 
-Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra, em tempo real, o consumo do seu plano do Claude: a **sessão de 5 horas** e o **limite semanal**.
+Widget incorporado à barra de tarefas do Windows (à direita, ao lado do relógio, ou à esquerda) que mostra, em tempo real, o consumo do seu plano do Claude: a **sessão de 5 horas** e o **limite semanal**.
 
 ![Widget na barra de tarefas](docs/preview.png)
 
@@ -10,7 +10,9 @@ Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra,
 
 ## Funcionalidades
 
-- **Layout em grid** ao lado do relógio:
+- **Incorporado à barra de tarefas**: o widget é uma janela filha da barra, então some junto quando ela se oculta automaticamente, acompanha a barra se ela estiver no topo e fica atrás de apps em tela cheia.
+- **Posição à esquerda ou à direita**: botão direito → Posição na barra de tarefas. À esquerda, ele fica depois do botão de Widgets (clima) do Windows 11, se estiver ligado. A escolha fica em `%LOCALAPPDATA%\ClaudeConsumo\settings.json`.
+- **Layout em grid**:
 
   ```
   ┌───────┬──────────────┐
@@ -29,8 +31,8 @@ Widget para a barra de tarefas do Windows que fica ao lado do relógio e mostra,
   - aproveita o uso que o Claude Code já consultou (`cachedUsageUtilization` em `~/.claude.json`), sem gastar consulta;
   - salva o último resultado em `%LOCALAPPDATA%\ClaudeConsumo\state.json`, para que reiniciar não gere consulta extra;
   - ao receber 429, mantém os últimos dados e espera 10, 20 e até 30 min antes de tentar de novo.
-- **Menu do botão direito**: Atualizar agora, Iniciar com o Windows, Avisar quando o Claude pedir permissão, Sair.
-- Acompanha o **tema claro/escuro** do Windows, se adapta ao **DPI** e se esconde em jogos de tela cheia e no modo apresentação.
+- **Menu do botão direito**: Atualizar agora, Iniciar com o Windows, Avisar quando o Claude pedir permissão, Posição na barra de tarefas (Esquerda/Direita), Sair.
+- Acompanha o **tema claro/escuro** do Windows e se adapta ao **DPI**. Se o Explorer reiniciar, o widget volta sozinho para a nova barra.
 - Roda em **instância única**, sem ícone na barra e sem roubar o foco.
 
 ## Estados do Clawd
@@ -123,7 +125,9 @@ src/ClaudeConsumo/
   Assets/clawd_*.png        # sprite sheets (quadros de 24×20)
   Assets/clawd_*.json       # duração de cada quadro (exportado pelo Aseprite)
   Program.cs                # entrada: widget, --hook, --install-hook, --uninstall-hook
-  MainWindow.xaml(.cs)      # widget: layout, animação, posição e tooltip
+  TaskbarWidget.xaml(.cs)   # conteúdo do widget: layout, animação, tooltip e menu
+  TaskbarHost.cs            # hospeda o widget como janela filha da barra e o posiciona
+  AppSettings.cs            # preferências (posição esquerda/direita)
   ActivityMonitor.cs        # estado do Clawd a partir dos transcripts do Claude Code
   HookBridge.cs             # hook Notification (pedidos de permissão) e sua instalação
   UsageService.cs           # leitura do token e consulta à API de uso
@@ -147,6 +151,7 @@ Defina a variável `CLAUDECONSUMO_DEBUG=1` antes de abrir o app para gravar um l
 | `!` no lugar das porcentagens | Sem login no Claude Code. Rode `claude` e faça login. |
 | `--%` | A API ainda não respondeu ou está sem conexão. Passe o mouse para ver o motivo. |
 | Widget fora do lugar | Barra de tarefas vertical ou em outro monitor. O widget usa a barra principal. |
+| À esquerda, por cima de ícones | Com os ícones da barra alinhados à esquerda, o widget fica depois do botão Iniciar e pode cobrir ícones fixados. Use a posição Direita. |
 
 ## Aviso
 

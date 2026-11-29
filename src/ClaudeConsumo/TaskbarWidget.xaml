@@ -1,13 +1,10 @@
-<Window x:Class="ClaudeConsumo.MainWindow"
-        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Claude Consumo"
-        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True" ShowActivated="False"
-        SizeToContent="Width" Height="48"
-        FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12">
+<UserControl x:Class="ClaudeConsumo.TaskbarWidget"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Transparent"
+             FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12">
 
-    <Window.Resources>
+    <UserControl.Resources>
         <Style x:Key="Label" TargetType="TextBlock">
             <Setter Property="FontSize" Value="11" />
             <Setter Property="Opacity" Value="0.7" />
@@ -20,7 +17,7 @@
             <Setter Property="TextAlignment" Value="Right" />
             <Setter Property="MinWidth" Value="32" />
         </Style>
-    </Window.Resources>
+    </UserControl.Resources>
 
     <!-- Fundo quase transparente: garante hover/clique em toda a área -->
     <Border x:Name="Root" Background="#01000000" CornerRadius="4" Padding="4,0,8,0"
@@ -28,7 +25,8 @@
             ToolTipService.Placement="Top"
             MouseLeftButtonUp="Root_MouseLeftButtonUp">
         <Border.ToolTip>
-            <ToolTip x:Name="Tip" Padding="10,8">
+            <!-- Cor própria: sem isso herda o texto branco da barra (tema escuro) -->
+            <ToolTip x:Name="Tip" Padding="10,8" Foreground="{DynamicResource {x:Static SystemColors.InfoTextBrushKey}}">
                 <StackPanel MinWidth="230">
                     <TextBlock Text="Consumo do Claude" FontWeight="SemiBold" Margin="0,0,0,6" />
                     <Grid>
@@ -57,6 +55,10 @@
                 <MenuItem Header="Atualizar agora" Click="Refresh_Click" />
                 <MenuItem x:Name="AutoStartItem" Header="Iniciar com o Windows" IsCheckable="True" Click="AutoStart_Click" />
                 <MenuItem x:Name="HookItem" Header="Avisar quando o Claude pedir permissão" IsCheckable="True" Click="Hook_Click" />
+                <MenuItem Header="Posição na barra de tarefas">
+                    <MenuItem x:Name="PosLeftItem" Header="Esquerda" IsCheckable="True" Click="PosLeft_Click" />
+                    <MenuItem x:Name="PosRightItem" Header="Direita" IsCheckable="True" Click="PosRight_Click" />
+                </MenuItem>
                 <Separator />
                 <MenuItem Header="Sair" Click="Exit_Click" />
             </ContextMenu>
@@ -95,4 +97,4 @@
             </StackPanel>
         </Grid>
     </Border>
-</Window>
+</UserControl>

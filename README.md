@@ -85,7 +85,22 @@ dotnet publish src\ClaudeConsumo -c Release -o dist
 .\dist\ClaudeConsumo.exe
 ```
 
-Para abrir junto com o Windows, clique com o botão direito no widget e marque **Iniciar com o Windows**.
+### Como abrir
+
+- **Menu Iniciar:** procure por **Claude Consumo**. O atalho é criado na primeira vez que o widget abre.
+- **Executável:** `dist\ClaudeConsumo.exe`.
+
+### Iniciar com o Windows
+
+Clique com o botão direito no widget e marque **Iniciar com o Windows**, ou rode:
+
+```powershell
+.\dist\ClaudeConsumo.exe --enable-startup
+```
+
+Isso cria uma tarefa **ClaudeConsumo** no Agendador de Tarefas, disparada no logon com 10 s de atraso para a barra de tarefas já estar pronta. Também mantém uma entrada em `HKCU\...\CurrentVersion\Run` como reserva. A tarefa é o mecanismo principal porque o Windows pode pular entradas da chave `Run` no login. Como o app é de instância única, os dois mecanismos nunca abrem duas cópias.
+
+Para desligar, desmarque o item no menu ou rode `--disable-startup`.
 
 > Para atualizar uma instalação existente, feche o widget (botão direito → Sair) antes de rodar o `dotnet publish` de novo.
 
